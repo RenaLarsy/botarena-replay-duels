@@ -1,74 +1,70 @@
-// Bot interface: a bot is { id, name, blurb, bid(state) }.
-// state = { seed, playing, orderIndex, ordersLeft, size, ceiling, cost,
-//           capacityLeft, score, foeScore, seat, botId, foeId, rng }
-// bid(state) returns one hidden integer bid, or null to pass.
-// Valid only if bid > cost (3/unit), bid <= ceiling, capacityLeft >= size.
+// Six built-in BotArena bots. Interface: { id, name, color, blurb, bid(state) }.
+// bid(state) returns an integer bid, or null to pass. State fields:
+// size, ceiling, cost, capacityLeft, foeCapacityLeft, ordersLeft, orderIndex,
+// score, foeScore, seat, seed, playing, rng (seeded, deterministic).
 
-function clampBid(want, s) {
-  if (s.capacityLeft < s.size) return null;
-  const bid = Math.round(want);
-  if (bid <= s.cost) return s.cost + 1 <= s.ceiling ? s.cost + 1 : null;
-  return bid <= s.ceiling ? bid : null;
+function bidAtMargin(state, margin) {
+  if (state.capacityLeft < state.size) return null;
+  const bid = state.cost + margin;
+  return bid <= state.ceiling ? bid : null;
+}
+
+// Ledger v1: the plain baseline — always asks cost + 6, never skips an order.
+export function ledgerV1Bid(state) {
+  return bidAtMargin(state, 6);
+}
+
+// Ledger v2: skips bulky thin orders, asks ~70% of the headroom while
+// capacity is precious, then discounts late to spend what is left.
+export function ledgerV2Bid(state) {
+  if (state.capacityLeft < state.size) return null;
+  const headroom = state.ceiling - state.cost;
+  if (headroom < 2) return null;
+  const late = state.ordersLeft <= 7;
+  if (!late && state.size >= 4 && headroom < 13) return null;
+  if (!late && headroom / state.size < 1.6 && state.capacityLeft <= 16) return null;
+  let margin = Math.max(7, Math.round(headroom * 0.7));
+  if (late) margin = Math.max(3, Math.round(headroom * 0.45));
+  return bidAtMargin(state, Math.min(headroom, margin));
+}
+
+// Penny: undercuts at cost + 3, but only on small orders it can churn.
+export function pennyBid(state) {
+  if (state.size > 2 && state.ordersLeft > 5) return null;
+  return bidAtMargin(state, 3);
+}
+
+// Baron: only rich ceilings, bids ceiling - 2; rare wins, fat profit.
+export function baronBid(state) {
+  if (state.capacityLeft < state.size || state.ceiling < 14) return null;
+  const bid = state.ceiling - 2;
+  return bid > state.cost ? bid : null;
+}
+
+// Miser: guards capacity for small orders and rich ceilings only.
+export function miserBid(state) {
+  if (state.capacityLeft < state.size) return null;
+  const rich = state.ceiling - state.cost >= 9;
+  if (state.size > 2 && !rich && state.ordersLeft > 6) return null;
+  return bidAtMargin(state, rich ? 5 : 3);
+}
+
+// Gambler: seeded-random margin 4-11, so replays still reproduce exactly.
+export function gamblerBid(state) {
+  if (state.capacityLeft < state.size) return null;
+  if (state.size >= 5 && state.ordersLeft > 6) return null;
+  return bidAtMargin(state, 4 + Math.floor(state.rng() * 8));
 }
 
 export const BOTS = [
-  {
-    id: 'sprint', name: 'Sprint', color: '#ffb454',
-    blurb: 'Bids a hair above cost to win volume early.',
-    bid(s) { return clampBid(s.cost + 1 + (s.size >= 4 ? 1 : 0), s); },
-  },
-  {
-    id: 'marge', name: 'Marge', color: '#4dd0c4',
-    blurb: 'Bids for margin: about 80% of the ceiling or passes.',
-    bid(s) {
-      const want = Math.max(s.cost + 3, Math.floor(s.ceiling * 0.8));
-      return want <= s.ceiling ? clampBid(want, s) : null;
-    },
-  },
-  {
-    id: 'taktik-v1', name: 'Taktik v1', color: '#7aa2ff',
-    blurb: 'Adapts to capacity and orders left; guards late capacity.',
-    bid(s) {
-      const pressure = s.capacityLeft / Math.max(1, s.ordersLeft);
-      const share = pressure > 1.1 ? 0.55 : pressure > 0.7 ? 0.68 : 0.82;
-      if (s.ordersLeft <= 4 && s.capacityLeft < s.size + 2) return null;
-      return clampBid(Math.max(s.cost + 2, s.ceiling * share), s);
-    },
-  },
-  {
-    id: 'taktik-v2', name: 'Taktik v2', color: '#b48cff',
-    blurb: 'v1 plus value density: cheap small orders get sharper bids.',
-    bid(s) {
-      const density = (s.ceiling - s.cost) / s.size;
-      const pressure = s.capacityLeft / Math.max(1, s.ordersLeft);
-      let share = pressure > 1.1 ? 0.5 : pressure > 0.7 ? 0.62 : 0.78;
-      if (density >= 6) share -= 0.12;
-      if (density <= 1.5 && s.ordersLeft > 6) return null;
-      if (s.ordersLeft <= 3 && s.capacityLeft >= s.size) share = 0.45;
-      return clampBid(Math.max(s.cost + 1, s.ceiling * share), s);
-    },
-  },
-  {
-    id: 'ledger', name: 'Ledger', color: '#8be26a',
-    blurb: 'Only takes orders paying at least 3 profit per unit.',
-    bid(s) {
-      const want = s.cost + 3 * s.size;
-      if (want > s.ceiling) return s.ordersLeft <= 5 ? clampBid(s.cost + 2, s) : null;
-      return clampBid(Math.min(want, s.ceiling - 1), s);
-    },
-  },
-  {
-    id: 'zufall-fix', name: 'Zufall-fix', color: '#ff7a9c',
-    blurb: 'Seeded pseudo-random bids — same seed, same bids.',
-    bid(s) {
-      if (s.capacityLeft < s.size || s.ceiling <= s.cost) return null;
-      if (s.rng() < 0.12) return null;
-      const span = s.ceiling - s.cost;
-      return s.cost + 1 + Math.floor(s.rng() * span);
-    },
-  },
+  { id: 'ledger-v1', name: 'Ledger v1', color: '#8a94a6', blurb: 'Baseline: always cost + 6, never skips.', bid: ledgerV1Bid },
+  { id: 'ledger-v2', name: 'Ledger v2', color: '#ffb02e', blurb: 'Skips bulky thin orders, asks 70% of headroom, discounts late.', bid: ledgerV2Bid },
+  { id: 'penny', name: 'Penny', color: '#39d98a', blurb: 'Undercutter: cost + 3 on small orders only.', bid: pennyBid },
+  { id: 'baron', name: 'Baron', color: '#c792ff', blurb: 'Rich ceilings only, bids ceiling - 2.', bid: baronBid },
+  { id: 'miser', name: 'Miser', color: '#4cc3ff', blurb: 'Guards capacity for small or rich orders.', bid: miserBid },
+  { id: 'gambler', name: 'Gambler', color: '#ff6b81', blurb: 'Seeded-random margin 4-11, still replayable.', bid: gamblerBid },
 ];
 
 export function botById(id) {
-  return BOTS.find((b) => b.id === id) || BOTS[0];
+  return BOTS.find((bot) => bot.id === id) || BOTS[0];
 }

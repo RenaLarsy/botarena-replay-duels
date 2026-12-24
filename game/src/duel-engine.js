@@ -1,26 +1,16 @@
-// BotArena duel engine: sealed-bid delivery orders, deterministic from a seed.
-// Rules: 30 orders, size 1-5, ceiling 8-28, capacity 24, cost 3/unit.
-// A bid is valid only above cost, at or under the ceiling, with capacity left.
-// Lowest valid bid wins; equal bids go to Seat A (fixed priority, shown in UI).
-// Every order sequence is played twice with seats swapped; totals decide.
+// BotArena duel engine: deterministic sealed-bid delivery duels.
+// Rules: 30 orders (size 1-5, ceiling 8-28, cost 3/unit), 24 capacity per
+// playing, lowest valid bid wins, tie goes to Seat A, no valid bid = nobody.
+// The same 30 orders are played twice with seats swapped; totals decide.
 
-export const ORDERS_PER_DUEL = 30;
-export const START_CAPACITY = 24;
+export const ORDERS_PER_SEQUENCE = 30;
+export const CAPACITY_PER_PLAYING = 24;
 export const COST_PER_UNIT = 3;
 
-export function seedToInt(seed) {
-  let h = 2166136261;
-  const s = String(seed);
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
-
-export function makeRng(seed) {
-  let a = seedToInt(seed) || 1;
-  return function next() {
+// Small seeded PRNG (mulberry32) so a seed always yields the same sequence.
+export function seededRng(seed) {
+  let a = (Number(seed) >>> 0) || 1;
+  return function nextRandom() {
     a |= 0; a = (a + 0x6D2B79F5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
@@ -28,120 +18,115 @@ export function makeRng(seed) {
   };
 }
 
+// The 30 delivery orders for a seed: size 1-5 units, ceiling 8-28 points.
 export function ordersForSeed(seed) {
-  const rng = makeRng('orders:' + seed);
+  const rng = seededRng(seed);
   const orders = [];
-  for (let i = 0; i < ORDERS_PER_DUEL; i++) {
+  for (let i = 0; i < ORDERS_PER_SEQUENCE; i += 1) {
     const size = 1 + Math.floor(rng() * 5);
     const ceiling = 8 + Math.floor(rng() * 21);
-    orders.push({ index: i + 1, size, ceiling, cost: size * COST_PER_UNIT });
+    orders.push({ index: i, size, ceiling, cost: size * COST_PER_UNIT });
   }
   return orders;
 }
 
+// A bid is valid only if: integer, above cost, at most the ceiling, and the
+// bot still has at least `size` capacity left. Anything else is a pass.
 export function validBid(bid, order, capacityLeft) {
-  return Number.isInteger(bid) && bid > order.cost && bid <= order.ceiling
+  return Number.isInteger(bid)
+    && bid > order.cost
+    && bid <= order.ceiling
     && capacityLeft >= order.size;
 }
 
-function bidReason(bid, order, capacityLeft) {
-  if (bid === null || bid === undefined) {
-    return capacityLeft < order.size
-      ? 'passed with only ' + capacityLeft + ' capacity left'
-      : order.ceiling <= order.cost ? 'could not bid above cost ' + order.cost + ' under ceiling ' + order.ceiling
-      : 'passed';
-  }
-  if (!Number.isInteger(bid)) return 'not an integer bid';
-  if (capacityLeft < order.size) return 'not enough capacity left';
-  if (bid <= order.cost) return 'bid not above cost ' + order.cost;
-  if (bid > order.ceiling) return 'bid above ceiling ' + order.ceiling;
-  return 'valid';
+// Why a bid was rejected, for honest on-screen explanations.
+export function bidRejectionReason(bid, order, capacityLeft) {
+  if (bid === null || bid === undefined) return 'pass';
+  if (!Number.isInteger(bid)) return 'not an integer';
+  if (capacityLeft < order.size) return 'not enough capacity';
+  if (bid <= order.cost) return 'not above cost';
+  if (bid > order.ceiling) return 'above ceiling';
+  return '';
 }
 
-// One playing: seatA/seatB are bot objects {id,name,bid(state)}.
-export function playSequence(orders, seatA, seatB, seed, playing) {
-  const cap = { A: START_CAPACITY, B: START_CAPACITY };
-  const score = { A: 0, B: 0 };
-  const won = { A: 0, B: 0 };
+// FNV-1a hash of the canonical duel log: same seed + bots = same hash.
+export function duelLogHash(log) {
+  const canonical = JSON.stringify([
+    log.seed, log.botA, log.botB,
+    log.playings.map((p) => p.rows.map((r) => [
+      r.size, r.ceiling, r.bidA, r.bidB, r.winner, r.profit, r.capA, r.capB,
+    ])),
+    log.totals,
+  ]);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < canonical.length; i += 1) {
+    h ^= canonical.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0').toUpperCase();
+}
+
+// One playing of the 30 orders. seatA/seatB are bot objects; capacity and
+// score both start fresh (24 capacity) for every playing.
+export function runPlaying(orders, seatA, seatB, seed, playing) {
+  let capA = CAPACITY_PER_PLAYING;
+  let capB = CAPACITY_PER_PLAYING;
+  let scoreA = 0;
+  let scoreB = 0;
   const rows = [];
   for (const order of orders) {
-    const stateFor = (seat, bot, foe) => ({
-      seed, playing, orderIndex: order.index, ordersLeft: ORDERS_PER_DUEL - order.index + 1,
+    const base = {
       size: order.size, ceiling: order.ceiling, cost: order.cost,
-      capacityLeft: cap[seat], score: score[seat], foeScore: score[seat === 'A' ? 'B' : 'A'],
-      seat, botId: bot.id, foeId: foe.id,
-      rng: makeRng(seed + ':' + playing + ':' + order.index + ':' + bot.id),
+      orderIndex: order.index, ordersLeft: ORDERS_PER_SEQUENCE - order.index,
+      seed, playing,
+    };
+    // Sealed bids: both bots decide from the same pre-reveal state.
+    const rawA = seatA.bid({
+      ...base, seat: 'A', capacityLeft: capA, foeCapacityLeft: capB,
+      score: scoreA, foeScore: scoreB,
+      rng: seededRng(seed * 7919 + playing * 104729 + order.index * 31 + 7),
     });
-    const bidA = seatA.bid(stateFor('A', seatA, seatB));
-    const bidB = seatB.bid(stateFor('B', seatB, seatA));
-    const okA = validBid(bidA, order, cap.A);
-    const okB = validBid(bidB, order, cap.B);
-    let winner = null;
-    let why;
-    if (okA && okB && bidA === bidB) {
-      winner = 'A';
-      why = 'Tie at ' + bidA + ' — fixed Seat A priority decides.';
-    } else if (okA && (!okB || bidA < bidB)) {
-      winner = 'A';
-      why = okB ? 'Lower valid bid wins (' + bidA + ' < ' + bidB + ').'
-        : 'Only valid bid — ' + seatB.name + ' ' + bidReason(bidB, order, cap.B) + '.';
-    } else if (okB) {
-      winner = 'B';
-      why = okA ? 'Lower valid bid wins (' + bidB + ' < ' + bidA + ').'
-        : 'Only valid bid — ' + seatA.name + ' ' + bidReason(bidA, order, cap.A) + '.';
-    } else {
-      why = 'No valid bid (' + seatA.name + ' ' + bidReason(bidA, order, cap.A)
-        + '; ' + seatB.name + ' ' + bidReason(bidB, order, cap.B) + ') — order goes to nobody.';
-    }
+    const rawB = seatB.bid({
+      ...base, seat: 'B', capacityLeft: capB, foeCapacityLeft: capA,
+      score: scoreB, foeScore: scoreA,
+      rng: seededRng(seed * 7919 + playing * 104729 + order.index * 31 + 13),
+    });
+    const okA = validBid(rawA, order, capA);
+    const okB = validBid(rawB, order, capB);
+    const bidA = okA ? rawA : null;
+    const bidB = okB ? rawB : null;
+    let winner = null; // null = order goes to nobody
+    if (okA && okB) winner = bidA <= bidB ? 'A' : 'B'; // tie -> Seat A
+    else if (okA) winner = 'A';
+    else if (okB) winner = 'B';
     let profit = 0;
-    if (winner) {
-      const bid = winner === 'A' ? bidA : bidB;
-      profit = bid - order.cost;
-      cap[winner] -= order.size;
-      score[winner] += profit;
-      won[winner] += 1;
-    }
+    if (winner === 'A') { profit = bidA - order.cost; scoreA += profit; capA -= order.size; }
+    if (winner === 'B') { profit = bidB - order.cost; scoreB += profit; capB -= order.size; }
     rows.push({
-      playing, order: order.index, size: order.size, ceiling: order.ceiling, cost: order.cost,
-      bidA: bidA ?? null, bidB: bidB ?? null, validA: okA, validB: okB,
-      winner, profit, why,
-      capA: cap.A, capB: cap.B, scoreA: score.A, scoreB: score.B,
+      index: order.index, size: order.size, ceiling: order.ceiling, cost: order.cost,
+      rawA: rawA ?? null, rawB: rawB ?? null, bidA, bidB, winner, profit,
+      capA, capB, scoreA, scoreB,
+      tie: okA && okB && bidA === bidB,
+      reasonA: okA ? '' : bidRejectionReason(rawA, order, capA + (winner === 'A' ? order.size : 0)),
+      reasonB: okB ? '' : bidRejectionReason(rawB, order, capB + (winner === 'B' ? order.size : 0)),
     });
   }
-  return { rows, score, cap, won };
+  return { playing, seatA: seatA.id, seatB: seatB.id, rows, scoreA, scoreB, capA, capB };
 }
 
-// Full duel: same orders twice, seats swapped, capacity reset each playing.
-export function runDuel(botX, botY, seed) {
+// Full duel: same 30 orders twice, seats swapped in playing 2, totals decide.
+export function runDuel(seed, botA, botB) {
   const orders = ordersForSeed(seed);
-  const first = playSequence(orders, botX, botY, seed, 1);
-  const second = playSequence(orders, botY, botX, seed, 2);
-  const totalX = first.score.A + second.score.B;
-  const totalY = first.score.B + second.score.A;
+  const first = runPlaying(orders, botA, botB, seed, 1);
+  const second = runPlaying(orders, botB, botA, seed, 2);
+  const totalA = first.scoreA + second.scoreB;
+  const totalB = first.scoreB + second.scoreA;
   const log = {
-    format: 'botarena-duel/1', seed: String(seed),
-    botX: botX.id, botY: botY.id, tiePriority: 'Seat A',
-    orders, playings: [
-      { playing: 1, seatA: botX.id, seatB: botY.id, rows: first.rows },
-      { playing: 2, seatA: botY.id, seatB: botX.id, rows: second.rows },
-    ],
-    totalX, totalY,
-    winner: totalX > totalY ? botX.id : totalY > totalX ? botY.id : 'draw',
+    seed, botA: botA.id, botB: botB.id, orders,
+    playings: [first, second],
+    totals: { [botA.id]: totalA, [botB.id]: totalB },
+    winner: totalA === totalB ? null : (totalA > totalB ? botA.id : botB.id),
   };
   log.hash = duelLogHash(log);
   return log;
-}
-
-export function duelLogHash(log) {
-  const { hash, ...rest } = log;
-  const text = JSON.stringify(rest);
-  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
-  }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return ((h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')).slice(0, 12);
 }

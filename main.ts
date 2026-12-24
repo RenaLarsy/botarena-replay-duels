@@ -1,26 +1,32 @@
-// BotArena entry program (Node 22, standard library only).
-// Copies game/ and screenshots/ beside this file to /output and writes
-// /output/dossier.json with make.fun's vendored game library, unchanged.
-// Local check: mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+// BotArena entrypoint: copy game/ + screenshots/ to the output directory
+// and write dossier.json with the vendor builder. Node stdlib only.
+import { cpSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const here = dirname(fileURLToPath(import.meta.url));
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
-}
-writeFileSync(join(out, 'dossier.json'), buildDossier(out, {
+// Caps for this bounty, passed to buildDossier exactly as specified.
+const CAPS = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
   game_max_bytes: 50331648,
   game_path_max_bytes: 1000,
-}));
-console.log('BotArena dossier written to ' + out);
+};
+
+function copyTree(name: string): void {
+  const from = join(here, name);
+  if (!existsSync(from)) throw new Error(`missing ${name}/ next to main.ts`);
+  cpSync(from, join(outputDir, name), { recursive: true });
+}
+
+mkdirSync(outputDir, { recursive: true });
+copyTree('game');
+copyTree('screenshots');
+
+const dossier = buildDossier(outputDir, CAPS);
+writeFileSync(join(outputDir, 'dossier.json'), dossier);
+console.log(`BotArena dossier written to ${join(outputDir, 'dossier.json')} (${dossier.length} bytes)`);
