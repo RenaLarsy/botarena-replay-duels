@@ -27,6 +27,15 @@ mkdirSync(outputDir, { recursive: true });
 copyTree('game');
 copyTree('screenshots');
 
-const dossier = buildDossier(outputDir, CAPS);
+// The gate rebuilds the dossier from game/ + screenshots/ and compares it
+// byte for byte, so write exactly what buildDossier returns, nothing more.
+let dossier: string;
+try {
+  dossier = buildDossier(outputDir, CAPS);
+} catch (err) {
+  console.error('BotArena dossier refused:', err instanceof Error ? err.message : err);
+  process.exitCode = 1;
+  throw err;
+}
 writeFileSync(join(outputDir, 'dossier.json'), dossier);
 console.log(`BotArena dossier written to ${join(outputDir, 'dossier.json')} (${dossier.length} bytes)`);
